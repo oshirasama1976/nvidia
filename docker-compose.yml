@@ -1,0 +1,118 @@
+name: nemotron-rag
+
+# vLLM はこの compose では起動しない。
+# 既に別途起動済みの vLLM コンテナ (ホストの :8000) を api から利用する。
+
+services:
+  embeddings:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.7
+    command: --model-id ${EMBEDDING_MODEL:-BAAI/bge-m3}
+    restart: unless-stopped
+    volumes:
+      - hf-cache:/data
+    ports:
+      - "8080:80"
+
+  reranker:
+    build: ./reranker
+    restart: unless-stopped
+    environment:
+      - RERANKER_MODEL=${RERANKER_MODEL:-BAAI/bge-reranker-v2-m3}
+    volumes:
+      - reranker-cache:/root/.cache/huggingface
+    ports:
+      - "8081:80"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:80/health', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 240s
+
+  qdrant:
+    image: qdrant/qdrant:latest
+    restart: unless-stopped
+    ports:
+      - "6333:6333"
+      - "6334:6334"
+    volumes:
+      - qdrant-data:/qdrant/storage
+
+  api:
+    build: ./services/api
+    restart: unless-stopped
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - VLLM_BASE_URL=http://host.docker.internal:8000/v1
+      - VLLM_MODEL=${VLLM_MODEL}
+      - EMBEDDINGS_URL=http://embeddings:80
+      - RERANKER_URL=http://reranker:80
+      - QDRANT_URL=http://qdrant:6333
+      - QDRANT_COLLECTION=${QDRANT_COLLECTION:-docs}
+      - EMBEDDING_DIM=${EMBEDDING_DIM:-1024}
+      - TOP_K=${TOP_K:-20}
+      - TOP_N=${TOP_N:-5}
+      - USE_RERANKER=${USE_RERANKER:-true}
+    ports:
+      - "8001:8001"
+    depends_on:
+      embeddings:
+        condition: service_started
+      qdrant:
+        condition: service_started
+      reranker:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health', timeout=5)"]
+      interval: 10s
+      timeout: 8s
+      retries: 6
+      start_period: 30s
+
+  ingest:
+    build: ./tools
+    command: python ingest.py
+    environment:
+      - EMBEDDINGS_URL=http://embeddings:80
+      - QDRANT_URL=http://qdrant:6333
+      - QDRANT_COLLECTION=${QDRANT_COLLECTION:-docs}
+      - EMBEDDING_DIM=${EMBEDDING_DIM:-1024}
+      - DATA_DIR=/data
+    volumes:
+      - ./tools/data:/data:ro
+    depends_on:
+      embeddings:
+        condition: service_started
+      qdrant:
+        condition: service_started
+    profiles: ["tools"]
+
+  eval:
+    build: ./tools
+    command: python eval.py
+    environment:
+      - API_URL=http://api:8001
+      - QA_FILE=/srv/qa.example.jsonl
+    depends_on:
+      api:
+        condition: service_healthy
+    profiles: ["tools"]
+
+  ui:
+    build: ./ui
+    restart: unless-stopped
+    environment:
+      - API_URL=http://api:8001
+      - PYTHONUNBUFFERED=1
+    ports:
+      - "7860:7860"
+    depends_on:
+      api:
+        condition: service_healthy
+    profiles: ["ui"]
+
+volumes:
+  hf-cache:
+  qdrant-data:
+  reranker-cache:

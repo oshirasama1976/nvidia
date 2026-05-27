@@ -1,0 +1,13 @@
+# 環境設定（実値を含むためコミットしない）
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 取り込み対象データ（setup-corpus.sh で再生成。個人文書を含めない）
+tools/data/
+
+# ローカル専用の評価セット
+tools/qa.jsonl
